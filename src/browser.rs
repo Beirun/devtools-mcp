@@ -24,7 +24,8 @@ pub struct Config {
     /// DevTools HTTP endpoint, `host:port`.
     pub endpoint: String,
     pub launch: bool,
-    pub executable: String,
+    /// Command that starts the browser. `None` means look for a common one on PATH.
+    pub executable: Option<String>,
     /// A dedicated profile directory. `None` means the browser's own default
     /// profile, so launching starts the user's everyday browser.
     pub profile: Option<PathBuf>,
@@ -41,8 +42,7 @@ impl Config {
         Config {
             endpoint,
             launch: std::env::var("DEVTOOLS_MCP_LAUNCH").map_or(true, |v| v != "0"),
-            executable: std::env::var("DEVTOOLS_MCP_BROWSER")
-                .unwrap_or_else(|_| "helium-browser".to_string()),
+            executable: std::env::var("DEVTOOLS_MCP_BROWSER").ok(),
             profile: std::env::var("DEVTOOLS_MCP_PROFILE").ok().map(PathBuf::from),
             headless: std::env::var("DEVTOOLS_MCP_HEADLESS").is_ok_and(|v| v == "1"),
         }
@@ -51,7 +51,37 @@ impl Config {
     fn port(&self) -> &str {
         self.endpoint.rsplit(':').next().unwrap_or("9222")
     }
+
+    /// The configured browser command, or the first common one found on PATH.
+    fn browser_command(&self) -> Result<String> {
+        if let Some(exe) = &self.executable {
+            return Ok(exe.clone());
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        KNOWN_BROWSERS
+            .iter()
+            .find(|name| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
+            .map(|name| name.to_string())
+            .ok_or_else(|| {
+                anyhow!(
+                    "no Chromium-based browser found on PATH (tried {}); set DEVTOOLS_MCP_BROWSER to its command",
+                    KNOWN_BROWSERS.join(", ")
+                )
+            })
+    }
 }
+
+/// Commands tried, in order, when DEVTOOLS_MCP_BROWSER is not set.
+const KNOWN_BROWSERS: &[&str] = &[
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "brave",
+    "brave-browser",
+    "microsoft-edge-stable",
+    "helium-browser",
+];
 
 pub struct ConsoleEntry {
     pub level: String,
@@ -151,12 +181,14 @@ impl Browser {
         let ws_url = match self.discover().await {
             Some(url) => url,
             None if self.config.launch => {
-                self.launch()?;
-                self.wait_for_endpoint().await?
+                let exe = self.config.browser_command()?;
+                self.launch(&exe)?;
+                self.wait_for_endpoint(&exe).await?
             }
             None => bail!(
-                "no browser is listening on {}; start one with --remote-debugging-port or unset DEVTOOLS_MCP_LAUNCH=0",
-                self.config.endpoint
+                "no browser is listening on {}; start one with --remote-debugging-port={}, or remove DEVTOOLS_MCP_LAUNCH=0 so the server can start one",
+                self.config.endpoint,
+                self.config.port()
             ),
         };
         let (cdp, events) = Cdp::connect(&ws_url).await?;
@@ -193,8 +225,8 @@ impl Browser {
         version["webSocketDebuggerUrl"].as_str().map(str::to_string)
     }
 
-    fn launch(&self) -> Result<()> {
-        let mut cmd = Command::new(&self.config.executable);
+    fn launch(&self, exe: &str) -> Result<()> {
+        let mut cmd = Command::new(exe);
         cmd.arg(format!("--remote-debugging-port={}", self.config.port()));
         if let Some(profile) = &self.config.profile {
             std::fs::create_dir_all(profile)?;
@@ -212,11 +244,11 @@ impl Browser {
             // Its own process group, so the browser outlives this server.
             .process_group(0)
             .spawn()
-            .with_context(|| format!("cannot start {}", self.config.executable))?;
+            .with_context(|| format!("cannot start {exe}"))?;
         Ok(())
     }
 
-    async fn wait_for_endpoint(&self) -> Result<String> {
+    async fn wait_for_endpoint(&self, exe: &str) -> Result<String> {
         for _ in 0..60 {
             if let Some(url) = self.discover().await {
                 return Ok(url);
@@ -228,7 +260,7 @@ impl Browser {
              running, it was started without --remote-debugging-port={}: quit it fully and \
              start it again with that flag.",
             self.config.endpoint,
-            self.config.executable,
+            exe,
             self.config.port()
         ))
     }
