@@ -2,8 +2,11 @@
 //! rolling record of each page's console output and network traffic.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,26 +55,43 @@ impl Config {
         self.endpoint.rsplit(':').next().unwrap_or("9222")
     }
 
-    /// The configured browser command, or the first common one found on PATH.
+    /// The configured browser command, or the first common one found on PATH
+    /// (and, on Windows, in the usual install folders).
     fn browser_command(&self) -> Result<String> {
         if let Some(exe) = &self.executable {
             return Ok(exe.clone());
         }
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        KNOWN_BROWSERS
-            .iter()
-            .find(|name| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
-            .map(|name| name.to_string())
-            .ok_or_else(|| {
-                anyhow!(
-                    "no Chromium-based browser found on PATH (tried {}); set DEVTOOLS_MCP_BROWSER to its command",
-                    KNOWN_BROWSERS.join(", ")
-                )
-            })
+        let dirs: Vec<PathBuf> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        for name in KNOWN_BROWSERS {
+            if dirs.iter().any(|dir| is_program(dir, name)) {
+                return Ok(name.to_string());
+            }
+        }
+        #[cfg(windows)]
+        for (var, relative) in WINDOWS_INSTALLS {
+            if let Some(base) = std::env::var_os(var) {
+                let candidate = PathBuf::from(base).join(relative);
+                if candidate.is_file() {
+                    return Ok(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+        bail!(
+            "no Chromium-based browser found (looked on PATH for {}{}); set DEVTOOLS_MCP_BROWSER to its command",
+            KNOWN_BROWSERS.join(", "),
+            if cfg!(windows) { " and in the usual install folders" } else { "" }
+        )
     }
 }
 
+/// Whether `dir` holds a program called `name`; Windows programs end in `.exe`.
+fn is_program(dir: &Path, name: &str) -> bool {
+    dir.join(name).is_file() || (cfg!(windows) && dir.join(format!("{name}.exe")).is_file())
+}
+
 /// Commands tried, in order, when DEVTOOLS_MCP_BROWSER is not set.
+#[cfg(unix)]
 const KNOWN_BROWSERS: &[&str] = &[
     "google-chrome-stable",
     "google-chrome",
@@ -82,6 +102,27 @@ const KNOWN_BROWSERS: &[&str] = &[
     "microsoft-edge-stable",
     "helium-browser",
 ];
+
+#[cfg(windows)]
+const KNOWN_BROWSERS: &[&str] = &["chrome", "msedge", "brave", "chromium", "helium-browser"];
+
+/// Windows install locations, as (environment variable, path under it).
+#[cfg(windows)]
+const WINDOWS_INSTALLS: &[(&str, &str)] = &[
+    ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+    ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+    ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+    ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+    ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+    ("ProgramFiles", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+    ("LOCALAPPDATA", r"Chromium\Application\chrome.exe"),
+];
+
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 pub struct ConsoleEntry {
     pub level: String,
@@ -240,10 +281,13 @@ impl Browser {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Its own process group, so the browser outlives this server.
-            .process_group(0)
-            .spawn()
+            .stderr(Stdio::null());
+        // Detach the browser so it outlives this server.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.spawn()
             .with_context(|| format!("cannot start {exe}"))?;
         Ok(())
     }
