@@ -36,8 +36,8 @@ It is written in Rust on the official SDK, [rmcp](https://github.com/modelcontex
 
 ## Requirements
 
-- A Unix-like system. Linux is the tested platform. The code uses Unix process groups to start the browser, so Windows is not supported.
-- Rust 1.89 or newer. The crate uses the 2024 edition, and one dependency needs 1.89. Install Rust with [rustup](https://rustup.rs).
+- Linux, macOS or Windows 10 and 11. It has only been run on Linux. The Windows build compiles, but I have not run it on Windows. macOS should work, but I have not tried it, and automatic browser detection does not look inside `/Applications`, so set `DEVTOOLS_MCP_BROWSER` there.
+- Rust 1.89 or newer. The crate uses the 2024 edition, and one dependency needs 1.89. Install Rust with [rustup](https://rustup.rs). On Windows, Rust's default toolchain also needs the Visual Studio Build Tools with the "Desktop development with C++" workload.
 - A Chromium-based browser that you can start with `--remote-debugging-port`. Firefox does not speak the DevTools Protocol and is not supported.
 - An MCP client such as Claude Code.
 
@@ -51,7 +51,7 @@ cd devtools-mcp
 cargo build --release
 ```
 
-The binary is `target/release/devtools-mcp`. To put it on your `PATH` instead, run `cargo install --path .`, which installs it to `~/.cargo/bin/devtools-mcp`.
+The binary is `target/release/devtools-mcp`, or `target\release\devtools-mcp.exe` on Windows. The same commands work in PowerShell. To put it on your `PATH` instead, run `cargo install --path .`, which installs it to `~/.cargo/bin` (`%USERPROFILE%\.cargo\bin` on Windows).
 
 Running the binary by hand does nothing visible. It waits for an MCP client to talk to it over stdin, so register it with a client as described below.
 
@@ -66,13 +66,20 @@ brave --remote-debugging-port=9222 --user-data-dir="$HOME/.config/brave-debug"
 helium-browser --remote-debugging-port=9222
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+& "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\chrome-debug"
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\edge-debug"
+```
+
 Chrome 136 and later ignore the flag when it points at the default profile directory, so Chrome needs its own `--user-data-dir`. That profile starts without your usual logins and extensions. Other builds may honour the flag on their default profile. To check a browser, start it with the flag and open `http://127.0.0.1:9222/json/version`. If that returns JSON, the server can attach.
 
-To avoid typing the flag every time, put it wherever your browser reads its startup flags. Many Linux packages read a `*-flags.conf` file in `~/.config`, such as `chrome-flags.conf` or `chromium-flags.conf`. A desktop entry or shell alias also works.
+To avoid typing the flag every time, put it wherever your browser reads its startup flags. Many Linux packages read a `*-flags.conf` file in `~/.config`, such as `chrome-flags.conf` or `chromium-flags.conf`. A desktop entry or shell alias also works. On Windows, add the flag to the end of the Target field in the browser's shortcut properties.
 
 ### Letting the server start the browser
 
-If nothing is listening on the port, the server starts a browser with the port flag. It uses the command in `DEVTOOLS_MCP_BROWSER` if you set it, such as `google-chrome-stable`. Otherwise it takes the first of these found on your `PATH`: `google-chrome-stable`, `google-chrome`, `chromium`, `chromium-browser`, `brave`, `brave-browser`, `microsoft-edge-stable`, `helium-browser`. This only works if the browser is not already running. A browser that is already running without the flag will receive the launch as a request to open a new window, and the debugging port never appears. Quit the browser fully and try again.
+If nothing is listening on the port, the server starts a browser with the port flag. It uses the command in `DEVTOOLS_MCP_BROWSER` if you set it, such as `google-chrome-stable`. Otherwise it takes the first of these found on your `PATH`: `google-chrome-stable`, `google-chrome`, `chromium`, `chromium-browser`, `brave`, `brave-browser`, `microsoft-edge-stable`, `helium-browser`. On Windows the names are `chrome`, `msedge`, `brave`, `chromium` and `helium-browser`, and the server then also checks the usual install folders for Chrome, Edge, Brave and Chromium under `Program Files`, `Program Files (x86)` and `%LOCALAPPDATA%`. This only works if the browser is not already running. A browser that is already running without the flag will receive the launch as a request to open a new window, and the debugging port never appears. Quit the browser fully and try again.
 
 By default the server launches the browser on its default profile. Set `DEVTOOLS_MCP_PROFILE` to a directory to use a separate profile. The server then passes `--user-data-dir` with that directory, which Chrome 136 and later need.
 
@@ -91,6 +98,15 @@ claude mcp add -s user devtools \
   -e DEVTOOLS_MCP_BROWSER=google-chrome-stable \
   -e DEVTOOLS_MCP_PROFILE="$HOME/.config/chrome-debug" \
   -- "$PWD/target/release/devtools-mcp"
+```
+
+On Windows, in PowerShell:
+
+```powershell
+claude mcp add -s user devtools `
+  -e DEVTOOLS_MCP_BROWSER=chrome `
+  -e DEVTOOLS_MCP_PROFILE="$env:LOCALAPPDATA\chrome-debug" `
+  -- "$PWD\target\release\devtools-mcp.exe"
 ```
 
 Restart Claude Code or open `/mcp` to see the server connect. A quick check is to ask "list my browser pages", which should call `list_pages`.
@@ -112,6 +128,8 @@ Any client that can run a stdio server works. Most take a JSON entry like this:
 }
 ```
 
+On Windows, write the path with forward slashes or doubled backslashes, for example `"C:/tools/devtools-mcp.exe"`.
+
 ### Trying it without a client
 
 The MCP Inspector lets you call the tools from a web page:
@@ -119,6 +137,8 @@ The MCP Inspector lets you call the tools from a web page:
 ```sh
 npx @modelcontextprotocol/inspector ./target/release/devtools-mcp
 ```
+
+On Windows, point it at `.\target\release\devtools-mcp.exe`.
 
 ## Configuration
 
@@ -223,13 +243,13 @@ The debugging port gives every program on your machine full control of the brows
 
 ## Troubleshooting
 
-**"nothing answered on 127.0.0.1:9222 within 15s".** The browser was probably already running without the debugging flag, so the launch only opened a new window. Quit the browser completely, including background processes, and start it with `--remote-debugging-port=9222`.
+**"nothing answered on 127.0.0.1:9222 within 15s".** The browser was probably already running without the debugging flag, so the launch only opened a new window. Quit the browser completely, including background processes, and start it with `--remote-debugging-port=9222`. On Windows, Chrome and Edge often keep running in the system tray after you close the window. End them in Task Manager first.
 
 **The port never opens with Chrome.** Chrome 136 and later ignore the flag on the default profile. Add `--user-data-dir` with a new directory.
 
 **"no browser is listening" and no browser starts.** `DEVTOOLS_MCP_LAUNCH=0` is set. Remove it, or start the browser yourself with the flag.
 
-**"no Chromium-based browser found on PATH".** None of the commands listed under [Letting the server start the browser](#letting-the-server-start-the-browser) exists on your `PATH`. Set `DEVTOOLS_MCP_BROWSER` to your browser's command.
+**"no Chromium-based browser found".** None of the commands listed under [Letting the server start the browser](#letting-the-server-start-the-browser) exists on your `PATH`, or in the install folders on Windows. Set `DEVTOOLS_MCP_BROWSER` to your browser's command or full path.
 
 **Another program already uses port 9222.** Choose a different port, start the browser with that port, and set `DEVTOOLS_MCP_URL` to match.
 
@@ -242,7 +262,7 @@ The debugging port gives every program on your machine full control of the brows
 ## Limitations
 
 - Chromium-based browsers only.
-- Unix only.
+- The Windows build has been cross-compiled from Linux but never run on Windows.
 - `dom`, `styles` and `screenshot` select elements with `querySelector` on the top-level document. They do not reach into iframes or shadow roots. Use `evaluate` for those.
 - There are no click, type or scroll tools. Use `evaluate` or the `cdp` tool with `Input.*` methods.
 - Only tabs are exposed. Extension pages and service workers are not.
