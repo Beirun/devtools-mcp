@@ -1,32 +1,63 @@
 # devtools-mcp
 
-An MCP server that gives an agent the browser's DevTools. It talks to any Chromium-based browser (Chrome, Chromium, Brave, Edge) over the Chrome DevTools Protocol and is built on the official Rust SDK, [rmcp](https://github.com/modelcontextprotocol/rust-sdk). The only network code is a small WebSocket client in `src/cdp.rs`.
+An MCP server that gives an agent the browser's DevTools. It talks to any Chromium-based browser (Chrome, Chromium, Brave, Edge) over the Chrome DevTools Protocol, so the agent can read the console and network panels, inspect the DOM and CSS, take screenshots, run JavaScript in a page, and throttle or resize the browser to test conditions.
 
-## Tools
+It is written in Rust on the official SDK, [rmcp](https://github.com/modelcontextprotocol/rust-sdk). The only network code besides the SDK is a small WebSocket client in `src/cdp.rs`. The server speaks MCP over stdio, so any MCP client can run it.
 
-| Tool | What it does |
+## Contents
+
+- [What it can do](#what-it-can-do)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Browser setup](#browser-setup)
+- [Registering the server](#registering-the-server)
+- [Configuration](#configuration)
+- [Tool reference](#tool-reference)
+- [Example prompts](#example-prompts)
+- [How it works](#how-it-works)
+- [Security](#security)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Development](#development)
+
+## What it can do
+
+| Area | Tools |
 | --- | --- |
-| `list_pages`, `select_page`, `new_page`, `close_page` | Manage tabs |
-| `navigate` | Load a URL, reload, back, forward; waits for `load` |
-| `evaluate` | Run JavaScript like the console (top-level await works) |
-| `console` | `console.*` calls, uncaught exceptions, browser log entries |
-| `network`, `network_request` | The request list, then headers and bodies for one request |
-| `dom` | Outer HTML of an element from the live DOM |
-| `styles` | Matched CSS rules and computed values for an element |
-| `screenshot` | Viewport, full page or one element |
-| `storage` | localStorage, sessionStorage, cookies |
-| `performance` | DevTools metrics plus navigation and paint timing |
-| `accessibility` | The accessibility tree |
-| `emulate` | Viewport, pixel ratio, mobile, CPU and network throttling, user agent |
-| `cdp` | Any raw protocol command, for everything else |
+| Tabs | `list_pages`, `select_page`, `new_page`, `close_page` |
+| Navigation | `navigate` (load a URL, reload, back, forward) |
+| Console panel | `console`, `evaluate` |
+| Network panel | `network`, `network_request` |
+| Elements panel | `dom`, `styles`, `accessibility` |
+| Application panel | `storage` (localStorage, sessionStorage, cookies) |
+| Performance | `performance` |
+| Rendering | `screenshot`, `emulate` |
+| Everything else | `cdp`, which sends any raw protocol command |
 
-Every tool takes an optional `page` (an index from `list_pages` or an id prefix). Console and network capture start the first time a page is used by any tool, so call `list_pages` or `select_page` before the page does anything you want to see.
+## Requirements
 
-## Browser
+- A Unix-like system. Linux is the tested platform. The code uses Unix process groups to start the browser, so Windows is not supported.
+- Rust 1.89 or newer. The crate uses the 2024 edition, and one dependency needs 1.89. Install Rust with [rustup](https://rustup.rs).
+- A Chromium-based browser that you can start with `--remote-debugging-port`. Firefox does not speak the DevTools Protocol and is not supported.
+- An MCP client such as Claude Code.
 
-Any Chromium-based browser works, because they all speak the DevTools Protocol. Firefox does not, and is not supported. I have only tested it against one Chromium-based browser.
+## Installation
 
-The server attaches to a browser listening on `127.0.0.1:9222`, so start your browser with `--remote-debugging-port=9222`:
+Clone the repository and build a release binary:
+
+```sh
+git clone https://github.com/Beirun/devtools-mcp.git
+cd devtools-mcp
+cargo build --release
+```
+
+The binary is `target/release/devtools-mcp`. To put it on your `PATH` instead, run `cargo install --path .`, which installs it to `~/.cargo/bin/devtools-mcp`.
+
+Running the binary by hand does nothing visible. It waits for an MCP client to talk to it over stdin, so register it with a client as described below.
+
+## Browser setup
+
+The server attaches to a browser that is listening on `127.0.0.1:9222`, so start your browser with `--remote-debugging-port=9222`:
 
 ```sh
 google-chrome-stable --remote-debugging-port=9222 --user-data-dir="$HOME/.config/chrome-debug"
@@ -37,27 +68,193 @@ helium-browser --remote-debugging-port=9222
 
 Chrome 136 and later ignore the flag when it points at the default profile directory, so Chrome needs its own `--user-data-dir`. That profile starts without your usual logins and extensions. Other builds may honour the flag on their default profile. To check a browser, start it with the flag and open `http://127.0.0.1:9222/json/version`. If that returns JSON, the server can attach.
 
-To avoid typing the flag, put it wherever your browser reads its startup flags. Many Linux packages read a `*-flags.conf` file in `~/.config`, such as `chrome-flags.conf` or `chromium-flags.conf`. A desktop entry or shell alias also works.
+To avoid typing the flag every time, put it wherever your browser reads its startup flags. Many Linux packages read a `*-flags.conf` file in `~/.config`, such as `chrome-flags.conf` or `chromium-flags.conf`. A desktop entry or shell alias also works.
 
-If nothing is listening, the server starts the browser named in `DEVTOOLS_MCP_BROWSER` with the port flag, so set it to your browser's command, such as `google-chrome-stable`. If that browser is already running without the flag, the launch just opens a window in that process and the port never appears. Quit the browser fully and start it again.
+### Letting the server start the browser
 
-The port gives every local process full control of the browser, tabs and logins included. It listens on localhost only.
+If nothing is listening on the port, the server starts a browser with the port flag. It uses the command in `DEVTOOLS_MCP_BROWSER` if you set it, such as `google-chrome-stable`. Otherwise it takes the first of these found on your `PATH`: `google-chrome-stable`, `google-chrome`, `chromium`, `chromium-browser`, `brave`, `brave-browser`, `microsoft-edge-stable`, `helium-browser`. This only works if the browser is not already running. A browser that is already running without the flag will receive the launch as a request to open a new window, and the debugging port never appears. Quit the browser fully and try again.
 
-Set `DEVTOOLS_MCP_PROFILE` to a directory to use a separate profile. The server then starts its own browser instance there with that `--user-data-dir`.
+By default the server launches the browser on its default profile. Set `DEVTOOLS_MCP_PROFILE` to a directory to use a separate profile. The server then passes `--user-data-dir` with that directory, which Chrome 136 and later need.
 
-| Variable | Default |
-| --- | --- |
-| `DEVTOOLS_MCP_URL` | `127.0.0.1:9222` |
-| `DEVTOOLS_MCP_BROWSER` | the command used to start a browser when none is listening |
-| `DEVTOOLS_MCP_PROFILE` | unset, so the browser's default profile |
-| `DEVTOOLS_MCP_HEADLESS` | unset; `1` starts the browser headless |
-| `DEVTOOLS_MCP_LAUNCH` | on; `0` never starts a browser |
+## Registering the server
 
-## Build and register
+### Claude Code
 
 ```sh
-cargo build --release
 claude mcp add -s user devtools -- "$PWD/target/release/devtools-mcp"
 ```
 
-Set `RUST_LOG=devtools_mcp=debug` to see connection problems on stderr.
+`-s user` makes the server available in every project. To pass settings, add `-e` options before the `--`:
+
+```sh
+claude mcp add -s user devtools \
+  -e DEVTOOLS_MCP_BROWSER=google-chrome-stable \
+  -e DEVTOOLS_MCP_PROFILE="$HOME/.config/chrome-debug" \
+  -- "$PWD/target/release/devtools-mcp"
+```
+
+Restart Claude Code or open `/mcp` to see the server connect. A quick check is to ask "list my browser pages", which should call `list_pages`.
+
+### Other MCP clients
+
+Any client that can run a stdio server works. Most take a JSON entry like this:
+
+```json
+{
+  "mcpServers": {
+    "devtools": {
+      "command": "/absolute/path/to/devtools-mcp",
+      "env": {
+        "DEVTOOLS_MCP_URL": "127.0.0.1:9222"
+      }
+    }
+  }
+}
+```
+
+### Trying it without a client
+
+The MCP Inspector lets you call the tools from a web page:
+
+```sh
+npx @modelcontextprotocol/inspector ./target/release/devtools-mcp
+```
+
+## Configuration
+
+All settings are environment variables. Every one is optional.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DEVTOOLS_MCP_URL` | `127.0.0.1:9222` | The browser's DevTools endpoint as `host:port`. A leading `http://` is accepted. |
+| `DEVTOOLS_MCP_BROWSER` | unset | The command used to start a browser when none is listening. When unset, the server uses the first common browser it finds on `PATH`. |
+| `DEVTOOLS_MCP_PROFILE` | unset | A profile directory. When set, a browser started by the server uses it through `--user-data-dir`. When unset, the browser uses its default profile. |
+| `DEVTOOLS_MCP_HEADLESS` | unset | Set to `1` to start the browser with `--headless=new` |
+| `DEVTOOLS_MCP_LAUNCH` | on | Set to `0` so the server never starts a browser and only attaches |
+| `RUST_LOG` | unset | Log filter. `devtools_mcp=debug` shows connection problems on stderr. |
+
+## Tool reference
+
+Every tool except `list_pages` and `select_page` takes an optional `page`. It is either the index shown by `list_pages` or a prefix of the page's target id. Without it, the tool uses the page chosen with `select_page`, or the first page if none was chosen. Pages are tabs only. Extensions and service workers are not listed.
+
+### Tabs and navigation
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `list_pages` | none | One line per tab: index, title, URL and a short id. A `*` marks the default page. Starts the browser if none is running. |
+| `select_page` | `page` (required) | Makes a page the default for later calls. It does not bring the tab to the front. |
+| `new_page` | `url` | Opens a tab, selects it, and waits for it to load. |
+| `close_page` | `page` | Closes the tab. |
+| `navigate` | `url`, `action` (`reload`, `back` or `forward`), `ignore_cache`, `page` | Loads the URL or performs the action, waits up to 15 seconds for the `load` event, then returns the title and URL. `url` wins over `action`. |
+
+### Console
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `evaluate` | `expression` (required), `await_promise` (default true), `page` | Runs JavaScript in the page like the console. Top-level `await` works and `let` or `const` can be redeclared. Objects come back as JSON. Values that cannot be serialized, such as DOM nodes, come back as a description. Output is capped at 30,000 characters. |
+| `console` | `level`, `limit` (default 50), `clear`, `page` | Console calls, uncaught exceptions and browser log entries (CSP, CORS, deprecations), newest last. `level` is one of `log`, `info`, `warning`, `error`, `debug` or `exception`, and `error` also matches exceptions. Each page keeps its latest 1,000 entries. |
+
+### Network
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `network` | `url_contains`, `resource_type`, `failed_only`, `limit` (default 50), `clear`, `page` | One line per request: id, status, method, type, time, size and URL. `resource_type` is a DevTools type such as `Document`, `XHR`, `Fetch`, `Script`, `Stylesheet` or `Image`. `failed_only` keeps failed requests and HTTP 400 and above. Each page keeps its latest 500 requests. |
+| `network_request` | `id` (required), `max_chars` (default 20,000), `page` | Request and response headers, the request body, and the response body for one request id from `network`. Binary bodies are reported by size, not shown. |
+
+### Elements
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `dom` | `selector` (default `html`), `max_chars` (default 20,000), `page` | Outer HTML of the first matching element, read from the live DOM after scripts have run. |
+| `styles` | `selector` (required), `properties`, `include_user_agent`, `page` | The CSS rules that match an element, strongest first, with inline styles on top. Give `properties` (for example `["display", "color"]`) to add computed values. Browser default rules are hidden unless `include_user_agent` is true. |
+| `accessibility` | `page` | The accessibility tree as an indented list of roles, names and values. Ignored nodes and anonymous generic nodes are skipped. Output stops at 500 nodes. |
+
+### Storage and performance
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `storage` | `kind` (required: `local`, `session` or `cookies`), `page` | The page's localStorage or sessionStorage as JSON, or its cookies with domain, path and flags. |
+| `performance` | `page` | DevTools metrics (heap size, DOM nodes, listeners, script and layout time) with zero values left out, plus navigation and paint timing. |
+
+### Rendering
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `screenshot` | `selector`, `full_page`, `format` (`png` or `jpeg`), `quality` (default 80), `page` | An image of the viewport, the whole scrollable page, or one element. |
+| `emulate` | `width` and `height` (set together), `device_scale_factor`, `mobile`, `cpu_throttle`, `network`, `user_agent`, `reset`, `page` | Applies overrides. `cpu_throttle` is a slowdown factor, where 1 is normal and 4 is four times slower. `network` is `offline`, `slow-3g`, `fast-3g` or `none`. `reset` clears every override first. Overrides last until reset or until the tab closes. |
+
+### Raw protocol access
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `cdp` | `method` (required), `params`, `browser_level`, `max_chars` (default 20,000), `page` | Sends any [DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) command and returns the JSON reply. Set `browser_level` for `Browser.*` and `Target.*` methods, which go to the browser instead of a page. |
+
+The `cdp` tool is the way to do anything the other tools do not cover. For example, there is no click or type tool, but `Input.dispatchMouseEvent` and `Input.insertText` are available through it, and so are the DOMDebugger, Audits, Memory and Tracing domains.
+
+## Example prompts
+
+- "List my open tabs and tell me which one is the staging site."
+- "Reload the page and show me any console errors."
+- "Which requests on this page failed, and what did the server send back?"
+- "Why is the heading on this page red? Show me the CSS rules."
+- "Take a screenshot of the checkout form."
+- "Throttle the network to slow 3G and check how long the page takes to load."
+- "Resize to a phone viewport and screenshot the navigation menu."
+- "Which images on this page are missing alt text?"
+
+## How it works
+
+The server is an MCP server over stdio, built with `#[tool_router]` from rmcp. On the first tool call it asks `http://<endpoint>/json/version` for the browser's WebSocket address and opens one connection to the browser. If nothing answers and launching is allowed, it starts the browser first.
+
+Each tab is attached with `Target.attachToTarget` in flat mode, so every command carries a session id over the single connection. The server enables the Runtime, Log, Network, Page and DOM domains on the tab and keeps a rolling record of its console entries and network requests. Tools read from that record or send fresh protocol commands.
+
+Commands time out after 30 seconds. Capture for a tab begins the first time any tool touches it. The browser replays console messages that already exist, but requests made before that moment are not recorded. Call `list_pages` and `select_page` early, then do whatever you want observed.
+
+The server never closes the browser it started. The browser runs in its own process group and keeps running after the server exits, and the next session reconnects to it.
+
+## Security
+
+The debugging port gives every program on your machine full control of the browser: every tab, every logged-in session, every cookie. It listens on localhost only, but that is still a large amount of access, so consider these points.
+
+- Open the port only when you want to use the tools. Starting the browser by hand with the flag is safer than adding it to a permanent flags file.
+- Tools act on live tabs. `navigate`, `evaluate`, `emulate` and `cdp` can change pages and trigger actions in your logged-in sessions.
+- Use a separate browser profile for work that does not need your accounts.
+- Review which MCP tool calls your client approves automatically.
+
+## Troubleshooting
+
+**"nothing answered on 127.0.0.1:9222 within 15s".** The browser was probably already running without the debugging flag, so the launch only opened a new window. Quit the browser completely, including background processes, and start it with `--remote-debugging-port=9222`.
+
+**The port never opens with Chrome.** Chrome 136 and later ignore the flag on the default profile. Add `--user-data-dir` with a new directory.
+
+**"no browser is listening" and no browser starts.** `DEVTOOLS_MCP_LAUNCH=0` is set. Remove it, or start the browser yourself with the flag.
+
+**"no Chromium-based browser found on PATH".** None of the commands listed under [Letting the server start the browser](#letting-the-server-start-the-browser) exists on your `PATH`. Set `DEVTOOLS_MCP_BROWSER` to your browser's command.
+
+**Another program already uses port 9222.** Choose a different port, start the browser with that port, and set `DEVTOOLS_MCP_URL` to match.
+
+**Console errors named `ERR_BLOCKED_BY_CLIENT`.** A content blocker in the browser stopped a request, usually analytics. The page did not fail.
+
+**The console or network list is empty.** Capture starts when a tool first uses the page, so earlier requests are not recorded. Reload the page with `navigate`, then read again.
+
+**Connection problems you cannot explain.** Run with `RUST_LOG=devtools_mcp=debug` and read the server's stderr.
+
+## Limitations
+
+- Chromium-based browsers only.
+- Unix only.
+- `dom`, `styles` and `screenshot` select elements with `querySelector` on the top-level document. They do not reach into iframes or shadow roots. Use `evaluate` for those.
+- There are no click, type or scroll tools. Use `evaluate` or the `cdp` tool with `Input.*` methods.
+- Only tabs are exposed. Extension pages and service workers are not.
+- Network capture covers requests made after attaching to a tab.
+
+## Development
+
+```sh
+cargo build            # debug build
+cargo build --release  # release build
+```
+
+The code is in three files. `src/cdp.rs` is the protocol client. `src/browser.rs` finds or starts the browser, attaches to tabs, and records console and network events. `src/main.rs` defines the tools.
+
+To exercise a change without an MCP client, use the MCP Inspector command from the installation section against your debug binary, or write a small script that sends JSON-RPC messages to the binary's stdin.
