@@ -1,5 +1,6 @@
 mod browser;
 mod cdp;
+mod input;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,6 +212,163 @@ struct CdpArgs {
 
 // ------------------------------------------------------------------ helpers
 
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    fn name(&self) -> &'static str {
+        match self {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ClickArgs {
+    /// CSS selector of the element to click. It is scrolled into view first.
+    selector: String,
+    /// Double click
+    double_click: Option<bool>,
+    /// left (default), right or middle
+    button: Option<MouseButton>,
+    /// Click even if another element covers the target's centre
+    force: Option<bool>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ClickAtArgs {
+    /// X in CSS pixels from the left of the viewport
+    x: f64,
+    /// Y in CSS pixels from the top of the viewport
+    y: f64,
+    /// Double click
+    double_click: Option<bool>,
+    /// left (default), right or middle
+    button: Option<MouseButton>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct HoverArgs {
+    /// CSS selector of the element to hover
+    selector: String,
+    /// Hover even if another element covers the target's centre
+    force: Option<bool>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FillArgs {
+    /// CSS selector of an input, textarea, select or contenteditable element
+    selector: String,
+    /// The value. For a select, an option's value or visible text.
+    value: String,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FormField {
+    /// CSS selector of the field
+    selector: String,
+    /// The value to set
+    value: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct FillFormArgs {
+    /// Fields to fill, in order
+    fields: Vec<FormField>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct TypeTextArgs {
+    /// Text to type
+    text: String,
+    /// CSS selector to focus first. Without it, the text goes to the element that already has focus.
+    selector: Option<String>,
+    /// Select the existing contents first so the typed text replaces them. Needs a selector.
+    clear: Option<bool>,
+    /// A key to press afterwards, such as Enter
+    submit_key: Option<String>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct PressKeyArgs {
+    /// A key or combination: Enter, Tab, Escape, ArrowDown, F5, a, Control+A, Shift+Tab, Control+Shift+R
+    key: String,
+    /// CSS selector to focus first. Without it, the key goes to the element that already has focus.
+    selector: Option<String>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DragArgs {
+    /// CSS selector of the element to pick up
+    from: String,
+    /// CSS selector of the element to drop on
+    to: String,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct UploadArgs {
+    /// CSS selector of an input[type=file]
+    selector: String,
+    /// Paths of files on this machine
+    paths: Vec<String>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum DialogAction {
+    Accept,
+    Dismiss,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct DialogArgs {
+    /// accept (OK) or dismiss (Cancel)
+    action: DialogAction,
+    /// Text to enter when the dialog is a prompt
+    prompt_text: Option<String>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct WaitForArgs {
+    /// Text that must appear somewhere in the page's visible text
+    text: Option<String>,
+    /// CSS selector that must match an element
+    selector: Option<String>,
+    /// Wait for the text or selector to disappear instead
+    gone: Option<bool>,
+    /// Give up after this many milliseconds. Defaults to 10000, at most 60000.
+    timeout_ms: Option<u64>,
+    page: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct ScrollArgs {
+    /// Scroll this element into view
+    selector: Option<String>,
+    /// Pixels to scroll right, negative for left. Used without a selector.
+    delta_x: Option<f64>,
+    /// Pixels to scroll down, negative for up. Used without a selector.
+    delta_y: Option<f64>,
+    page: Option<String>,
+}
+
 fn text(s: impl Into<String>) -> ContentBlock {
     ContentBlock::text(s.into())
 }
@@ -322,6 +480,64 @@ impl DevTools {
                 "\n(no load event within 15s; the page may still be loading, or the change stayed on the same document)"
             }
         )
+    }
+
+    fn open_dialog(&self, page: &Page) -> Option<browser::Dialog> {
+        self.browser
+            .with_state(&page.target, |s| s.dialog.clone())
+            .flatten()
+    }
+
+    /// Run an input action. A click that opens an alert or confirm blocks the page
+    /// until the dialog is handled, so a long wait with a dialog open counts as done.
+    async fn act(&self, page: &Page, action: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+        match tokio::time::timeout(Duration::from_secs(5), action).await {
+            Ok(result) => result,
+            Err(_) if self.open_dialog(page).is_some() => Ok(()),
+            Err(_) => bail!("the page did not respond to the input within 5s"),
+        }
+    }
+
+    /// After an action: give the page a moment, wait out a navigation it may have
+    /// started, and report an open dialog.
+    async fn settle(&self, page: &Page) -> String {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.open_dialog(page).is_none() && tokio::time::Instant::now() < deadline {
+            let ready = tokio::time::timeout(
+                Duration::from_millis(1500),
+                self.eval(page, "document.readyState", false),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok_and(|v| v["value"] == "complete"));
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        match self.open_dialog(page) {
+            Some(d) => format!(
+                "\nA {} dialog is open: {:?}{}. Call handle_dialog to accept or dismiss it.",
+                d.kind,
+                d.message,
+                if d.kind == "prompt" {
+                    format!(" (default {:?})", d.default_prompt)
+                } else {
+                    String::new()
+                }
+            ),
+            None => String::new(),
+        }
+    }
+
+    /// Scroll a selector's element into view and focus it.
+    async fn focus_selector(&self, page: &Page, selector: &str, select_all: bool) -> Result<i64> {
+        let node = page.query(selector).await?;
+        page.send("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node }))
+            .await
+            .ok();
+        input::focus(page, node, select_all).await?;
+        Ok(node)
     }
 }
 
@@ -1076,6 +1292,348 @@ impl DevTools {
                 self.page(&a.page).await?.send(&a.method, params).await?
             };
             Ok(vec![text(clip(&pretty(&reply), a.max_chars.unwrap_or(20000)))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Click an element by CSS selector. It is scrolled into view and clicked at its centre with real mouse events. Refuses, and names the culprit, when another element such as a modal covers it. Acts on the live page. Waits for any navigation the click starts and reports an open dialog."
+    )]
+    async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let (node, x, y) = input::locate(&page, &a.selector, a.force.unwrap_or(false)).await?;
+            let label = input::describe(&page, node).await;
+            let count = if a.double_click.unwrap_or(false) { 2 } else { 1 };
+            let button = a.button.as_ref().unwrap_or(&MouseButton::Left).name();
+            self.act(&page, input::click_point(&page, x, y, button, count))
+                .await?;
+            let note = self.settle(&page).await;
+            Ok(vec![text(format!("clicked {label}{note}"))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Click at viewport coordinates (CSS pixels from the top left). For canvases and anything a selector cannot reach."
+    )]
+    async fn click_at(
+        &self,
+        Parameters(a): Parameters<ClickAtArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let count = if a.double_click.unwrap_or(false) { 2 } else { 1 };
+            let button = a.button.as_ref().unwrap_or(&MouseButton::Left).name();
+            self.act(&page, input::click_point(&page, a.x, a.y, button, count))
+                .await?;
+            let note = self.settle(&page).await;
+            Ok(vec![text(format!("clicked at ({}, {}){note}", a.x, a.y))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Move the pointer over an element so hover menus and tooltips appear."
+    )]
+    async fn hover(&self, Parameters(a): Parameters<HoverArgs>) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let (node, x, y) = input::locate(&page, &a.selector, a.force.unwrap_or(false)).await?;
+            let label = input::describe(&page, node).await;
+            self.act(&page, input::move_to(&page, x, y)).await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(vec![text(format!("hovering over {label}"))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Set the value of a text input, textarea, select (by option value or visible text) or contenteditable element, firing the input and change events so frameworks notice. Acts on the live page."
+    )]
+    async fn fill(&self, Parameters(a): Parameters<FillArgs>) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let node = page.query(&a.selector).await?;
+            page.send("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node }))
+                .await
+                .ok();
+            let kind = input::fill(&page, node, &a.value).await?;
+            let label = input::describe(&page, node).await;
+            Ok(vec![text(format!("filled {label} ({kind})"))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Fill several form fields in one call. Stops at the first field that fails and says how many were filled."
+    )]
+    async fn fill_form(
+        &self,
+        Parameters(a): Parameters<FillFormArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let total = a.fields.len();
+            let mut lines = Vec::new();
+            for (i, field) in a.fields.iter().enumerate() {
+                let step = async {
+                    let node = page.query(&field.selector).await?;
+                    page.send("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node }))
+                        .await
+                        .ok();
+                    let kind = input::fill(&page, node, &field.value).await?;
+                    let label = input::describe(&page, node).await;
+                    Ok::<_, anyhow::Error>(format!("filled {label} ({kind})"))
+                }
+                .await;
+                match step {
+                    Ok(line) => lines.push(line),
+                    Err(e) => bail!(
+                        "field {} of {total} ({}): {e:#}\n{} filled before it",
+                        i + 1,
+                        field.selector,
+                        lines.len()
+                    ),
+                }
+            }
+            Ok(vec![text(lines.join("\n"))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Type text with real input events into an element (focused first when a selector is given) or into whatever has focus. Optionally replace the existing contents and press a key such as Enter afterwards. Acts on the live page."
+    )]
+    async fn type_text(
+        &self,
+        Parameters(a): Parameters<TypeTextArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let clear = a.clear.unwrap_or(false);
+            let target = match &a.selector {
+                Some(selector) => {
+                    let node = self.focus_selector(&page, selector, clear).await?;
+                    input::describe(&page, node).await
+                }
+                None if clear => bail!("clear needs a selector"),
+                None => "the focused element".to_string(),
+            };
+            if clear {
+                // The selection is active; typing replaces it. Delete first so an empty text clears too.
+                self.act(&page, input::press(&page, "Delete")).await?;
+            }
+            self.act(&page, input::insert_text(&page, &a.text)).await?;
+            if let Some(key) = &a.submit_key {
+                self.act(&page, input::press(&page, key)).await?;
+            }
+            let note = self.settle(&page).await;
+            Ok(vec![text(format!(
+                "typed {} characters into {target}{note}",
+                a.text.chars().count()
+            ))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Press a key or combination such as Enter, Tab, Escape, ArrowDown, F5, Control+A or Shift+Tab, with real key events. Optionally focus an element first. Acts on the live page."
+    )]
+    async fn press_key(
+        &self,
+        Parameters(a): Parameters<PressKeyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            if let Some(selector) = &a.selector {
+                self.focus_selector(&page, selector, false).await?;
+            }
+            self.act(&page, input::press(&page, &a.key)).await?;
+            let note = self.settle(&page).await;
+            Ok(vec![text(format!("pressed {}{note}", a.key))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Drag one element onto another with a mouse press, glide and release. Works for pointer-driven widgets such as sliders and sortable lists. Chromium's native HTML5 drag and drop needs drag events that this does not send, so it will not trigger those."
+    )]
+    async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let (from_node, fx, fy) = input::locate(&page, &a.from, false).await?;
+            let (to_node, tx, ty) = input::locate(&page, &a.to, true).await?;
+            let from_label = input::describe(&page, from_node).await;
+            let to_label = input::describe(&page, to_node).await;
+            self.act(&page, input::drag(&page, (fx, fy), (tx, ty))).await?;
+            let note = self.settle(&page).await;
+            Ok(vec![text(format!("dragged {from_label} onto {to_label}{note}"))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Attach files from this machine to an input[type=file]. The page can read the files, so only use paths the user asked for."
+    )]
+    async fn upload_file(
+        &self,
+        Parameters(a): Parameters<UploadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            if a.paths.is_empty() {
+                bail!("give at least one path");
+            }
+            let mut files = Vec::new();
+            for path in &a.paths {
+                let full = std::fs::canonicalize(path)
+                    .with_context(|| format!("cannot read {path:?}"))?;
+                if !full.is_file() {
+                    bail!("{path:?} is not a file");
+                }
+                files.push(full.to_string_lossy().into_owned());
+            }
+            let node = page.query(&a.selector).await?;
+            page.send(
+                "DOM.setFileInputFiles",
+                json!({ "nodeId": node, "files": files }),
+            )
+            .await?;
+            Ok(vec![text(format!(
+                "attached {} file(s) to {}",
+                files.len(),
+                input::describe(&page, node).await
+            ))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Accept or dismiss the JavaScript dialog (alert, confirm, prompt, beforeunload) that is blocking a page. Input tools report when a dialog opens."
+    )]
+    async fn handle_dialog(
+        &self,
+        Parameters(a): Parameters<DialogArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            let dialog = self
+                .open_dialog(&page)
+                .context("no dialog is open on this page")?;
+            let accept = matches!(a.action, DialogAction::Accept);
+            let mut params = json!({ "accept": accept });
+            if let Some(prompt) = &a.prompt_text {
+                params["promptText"] = json!(prompt);
+            }
+            page.send("Page.handleJavaScriptDialog", params).await?;
+            Ok(vec![text(format!(
+                "{} the {} dialog: {:?}",
+                if accept { "accepted" } else { "dismissed" },
+                dialog.kind,
+                dialog.message
+            ))])
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Wait until text appears in the page, an element matching a selector exists, or (with gone) either disappears. Polls every 200ms. Use it after a click or navigation that loads content."
+    )]
+    async fn wait_for(
+        &self,
+        Parameters(a): Parameters<WaitForArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            if a.text.is_none() && a.selector.is_none() {
+                bail!("give text, a selector, or both");
+            }
+            let page = self.page(&a.page).await?;
+            let gone = a.gone.unwrap_or(false);
+            let limit = Duration::from_millis(a.timeout_ms.unwrap_or(10_000).min(60_000));
+            let expression = format!(
+                "(() => {{ const t = {}; const s = {}; return (t === null || document.body.innerText.includes(t)) && (s === null || document.querySelector(s) !== null); }})()",
+                serde_json::to_string(&a.text)?,
+                serde_json::to_string(&a.selector)?
+            );
+            let started = tokio::time::Instant::now();
+            loop {
+                if let Some(d) = self.open_dialog(&page) {
+                    bail!("a {} dialog is open: {:?}; call handle_dialog", d.kind, d.message);
+                }
+                let present = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.eval(&page, &expression, false),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok_and(|v| v["value"] == true));
+                if present != gone {
+                    return Ok(vec![text(format!(
+                        "{} after {}ms",
+                        if gone { "gone" } else { "found" },
+                        started.elapsed().as_millis()
+                    ))]);
+                }
+                if started.elapsed() >= limit {
+                    bail!(
+                        "timed out after {}ms waiting for {}{}",
+                        limit.as_millis(),
+                        if gone { "disappearance of " } else { "" },
+                        [
+                            a.text.as_ref().map(|t| format!("text {t:?}")),
+                            a.selector.as_ref().map(|s| format!("selector {s:?}")),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        .await)
+    }
+
+    #[tool(
+        description = "Scroll an element into view, or scroll the page by a number of pixels with the mouse wheel."
+    )]
+    async fn scroll(
+        &self,
+        Parameters(a): Parameters<ScrollArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        done(async {
+            let page = self.page(&a.page).await?;
+            if let Some(selector) = &a.selector {
+                let node = page.query(selector).await?;
+                page.send("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node }))
+                    .await?;
+                return Ok(vec![text(format!(
+                    "scrolled {} into view",
+                    input::describe(&page, node).await
+                ))]);
+            }
+            let (dx, dy) = (a.delta_x.unwrap_or(0.0), a.delta_y.unwrap_or(0.0));
+            if dx == 0.0 && dy == 0.0 {
+                bail!("give a selector, or delta_x and delta_y");
+            }
+            let metrics = page.send("Page.getLayoutMetrics", json!({})).await?;
+            let view = &metrics["cssVisualViewport"];
+            let (cx, cy) = (
+                view["clientWidth"].as_f64().unwrap_or(400.0) / 2.0,
+                view["clientHeight"].as_f64().unwrap_or(300.0) / 2.0,
+            );
+            self.act(&page, input::wheel(&page, cx, cy, dx, dy)).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let position = self
+                .eval(&page, "({x: Math.round(scrollX), y: Math.round(scrollY)})", false)
+                .await
+                .map(|r| r["value"].clone())
+                .unwrap_or(Value::Null);
+            Ok(vec![text(format!(
+                "scrolled by ({dx}, {dy}); now at ({}, {})",
+                position["x"], position["y"]
+            ))])
         }
         .await)
     }

@@ -146,12 +146,22 @@ pub struct NetEntry {
     pub post_data: Option<String>,
 }
 
+/// A JavaScript dialog (alert, confirm, prompt, beforeunload) that is blocking a page.
+#[derive(Clone)]
+pub struct Dialog {
+    pub kind: String,
+    pub message: String,
+    pub default_prompt: String,
+}
+
 pub struct PageState {
     pub session: String,
     pub console: VecDeque<ConsoleEntry>,
     pub network: VecDeque<NetEntry>,
     /// Counts `load` events; navigation waits for it to move.
     pub loads: watch::Sender<u64>,
+    /// The dialog currently open on the page, if any.
+    pub dialog: Option<Dialog>,
 }
 
 #[derive(Default)]
@@ -398,6 +408,7 @@ impl Browser {
                     console: VecDeque::new(),
                     network: VecDeque::new(),
                     loads: watch::channel(0).0,
+                    dialog: None,
                 },
             );
         }
@@ -591,6 +602,14 @@ fn record(page: &mut PageState, method: &str, p: &Value) {
             }
         }
         "Page.loadEventFired" => page.loads.send_modify(|n| *n += 1),
+        "Page.javascriptDialogOpening" => {
+            page.dialog = Some(Dialog {
+                kind: p["type"].as_str().unwrap_or("alert").to_string(),
+                message: p["message"].as_str().unwrap_or_default().to_string(),
+                default_prompt: p["defaultPrompt"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+        "Page.javascriptDialogClosed" => page.dialog = None,
         _ => {}
     }
 }
