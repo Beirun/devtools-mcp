@@ -1,6 +1,6 @@
 # devtools-mcp
 
-An MCP server that gives an agent the browser's DevTools. It talks to any Chromium-based browser (Chrome, Chromium, Brave, Edge) over the Chrome DevTools Protocol, so the agent can read the console and network panels, inspect the DOM and CSS, take screenshots, run JavaScript in a page, and throttle or resize the browser to test conditions.
+An MCP server that gives an agent the browser's DevTools. It talks to any Chromium-based browser (Chrome, Chromium, Brave, Edge) over the Chrome DevTools Protocol, so the agent can read the console and network panels, inspect the DOM and CSS, take screenshots, run JavaScript in a page, click, type and fill in forms, and throttle or resize the browser to test conditions.
 
 It is written in Rust on the official SDK, [rmcp](https://github.com/modelcontextprotocol/rust-sdk). The only network code besides the SDK is a small WebSocket client in `src/cdp.rs`. The server speaks MCP over stdio, so any MCP client can run it.
 
@@ -32,6 +32,7 @@ It is written in Rust on the official SDK, [rmcp](https://github.com/modelcontex
 | Application panel | `storage` (localStorage, sessionStorage, cookies) |
 | Performance | `performance` |
 | Rendering | `screenshot`, `emulate` |
+| Interaction | `click`, `click_at`, `hover`, `fill`, `fill_form`, `type_text`, `press_key`, `drag`, `upload_file`, `handle_dialog`, `scroll`, `wait_for` |
 | Everything else | `cdp`, which sends any raw protocol command |
 
 ## Requirements
@@ -203,13 +204,34 @@ Every tool except `list_pages` and `select_page` takes an optional `page`. It is
 | `screenshot` | `selector`, `full_page`, `format` (`png` or `jpeg`), `quality` (default 80), `page` | An image of the viewport, the whole scrollable page, or one element. |
 | `emulate` | `width` and `height` (set together), `device_scale_factor`, `mobile`, `cpu_throttle`, `network`, `user_agent`, `reset`, `page` | Applies overrides. `cpu_throttle` is a slowdown factor, where 1 is normal and 4 is four times slower. `network` is `offline`, `slow-3g`, `fast-3g` or `none`. `reset` clears every override first. Overrides last until reset or until the tab closes. |
 
+### Interaction
+
+These tools send real input events through the DevTools `Input` domain, so pages see them as a user's clicks and keystrokes. They act on the live page, and in a logged-in session they can submit forms and trigger purchases. Elements are found with CSS selectors. Clicks and hovers scroll the element into view first.
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `click` | `selector` (required), `double_click`, `button` (`left`, `right` or `middle`), `force`, `page` | Clicks the centre of an element. If another element, such as a modal, covers that point, it refuses and names the covering element. `force` clicks anyway. Afterwards it waits for any navigation the click started, up to 10 seconds. |
+| `click_at` | `x`, `y` (required, CSS pixels from the top left of the viewport), `double_click`, `button`, `page` | Clicks a point. For canvases and anything a selector cannot reach. |
+| `hover` | `selector` (required), `force`, `page` | Moves the pointer over an element so menus and tooltips appear. |
+| `fill` | `selector` (required), `value` (required), `page` | Sets a text input, textarea, select or contenteditable element and fires the `input` and `change` events, so framework-controlled fields update. For a select, `value` is an option's value or its visible text. Checkboxes and file inputs are refused, with a hint to use `click` or `upload_file`. Password fields are never echoed back in the result. |
+| `fill_form` | `fields` (required, a list of `selector` and `value`), `page` | Fills several fields in order. It stops at the first failure and says how many were filled before it. |
+| `type_text` | `text` (required), `selector`, `clear`, `submit_key`, `page` | Types text with real input events into an element, or into whatever has focus when no selector is given. `clear` replaces the existing contents. `submit_key`, for example `Enter`, is pressed afterwards. |
+| `press_key` | `key` (required), `selector`, `page` | Presses a key or combination: `Enter`, `Tab`, `Escape`, the arrow keys, `Home`, `End`, `PageUp`, `PageDown`, `Delete`, `Backspace`, `F1` to `F12`, a single character, or a combination such as `Control+A`, `Shift+Tab` or `Control+Shift+R`. `Control+A`, `C`, `V`, `X`, `Z` and `Y` also run their editing commands. |
+| `drag` | `from`, `to` (required selectors), `page` | Presses on one element, glides to another and releases, with real mouse events. |
+| `upload_file` | `selector` (required, an `input[type=file]`), `paths` (required), `page` | Attaches files from this machine. The paths must exist. |
+| `handle_dialog` | `action` (required, `accept` or `dismiss`), `prompt_text`, `page` | Answers the `alert`, `confirm`, `prompt` or `beforeunload` dialog that is blocking the page. |
+| `scroll` | `selector`, `delta_x`, `delta_y`, `page` | Scrolls an element into view, or scrolls the page with the mouse wheel by the given pixels. |
+| `wait_for` | `text`, `selector`, `gone`, `timeout_ms` (default 10,000, at most 60,000), `page` | Polls every 200 ms until the text appears in the page, the selector matches an element, or, with `gone`, until they disappear. Fails on timeout. |
+
+A JavaScript dialog freezes its page until someone answers it. When a click, key press or typed text opens one, the tool reports it, and the next step is `handle_dialog`.
+
 ### Raw protocol access
 
 | Tool | Parameters | Result |
 | --- | --- | --- |
 | `cdp` | `method` (required), `params`, `browser_level`, `max_chars` (default 20,000), `page` | Sends any [DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) command and returns the JSON reply. Set `browser_level` for `Browser.*` and `Target.*` methods, which go to the browser instead of a page. |
 
-The `cdp` tool is the way to do anything the other tools do not cover. For example, there is no click or type tool, but `Input.dispatchMouseEvent` and `Input.insertText` are available through it, and so are the DOMDebugger, Audits, Memory and Tracing domains.
+The `cdp` tool is the way to do anything the other tools do not cover, such as the DOMDebugger, Audits, Memory and Tracing domains.
 
 ## Example prompts
 
@@ -221,12 +243,15 @@ The `cdp` tool is the way to do anything the other tools do not cover. For examp
 - "Throttle the network to slow 3G and check how long the page takes to load."
 - "Resize to a phone viewport and screenshot the navigation menu."
 - "Which images on this page are missing alt text?"
+- "Fill in the sign-up form with test data, submit it, and tell me what the page says afterwards."
+- "Click Add to cart, wait for the cart count to change, and screenshot the result."
+- "Click the menu button. If nothing happens, tell me what is covering it."
 
 ## How it works
 
 The server is an MCP server over stdio, built with `#[tool_router]` from rmcp. On the first tool call it asks `http://<endpoint>/json/version` for the browser's WebSocket address and opens one connection to the browser. If nothing answers and launching is allowed, it starts the browser first.
 
-Each tab is attached with `Target.attachToTarget` in flat mode, so every command carries a session id over the single connection. The server enables the Runtime, Log, Network, Page and DOM domains on the tab and keeps a rolling record of its console entries and network requests. Tools read from that record or send fresh protocol commands.
+Each tab is attached with `Target.attachToTarget` in flat mode, so every command carries a session id over the single connection. The server enables the Runtime, Log, Network, Page and DOM domains on the tab and keeps a rolling record of its console entries and network requests. Tools read from that record or send fresh protocol commands. The interaction tools send mouse and key events through the `Input` domain, and the server also tracks the page's JavaScript dialogs, because an open dialog blocks every other command until it is answered.
 
 Commands time out after 30 seconds. Capture for a tab begins the first time any tool touches it. The browser replays console messages that already exist, but requests made before that moment are not recorded. Call `list_pages` and `select_page` early, then do whatever you want observed.
 
@@ -237,7 +262,8 @@ The server never closes the browser it started. The browser runs in its own proc
 The debugging port gives every program on your machine full control of the browser: every tab, every logged-in session, every cookie. It listens on localhost only, but that is still a large amount of access, so consider these points.
 
 - Open the port only when you want to use the tools. Starting the browser by hand with the flag is safer than adding it to a permanent flags file.
-- Tools act on live tabs. `navigate`, `evaluate`, `emulate` and `cdp` can change pages and trigger actions in your logged-in sessions.
+- Tools act on live tabs. `navigate`, `evaluate`, `emulate`, `cdp` and every interaction tool can change pages and trigger actions in your logged-in sessions, such as sending a message or placing an order.
+- `upload_file` hands local files to a web page. Only attach paths you chose.
 - Use a separate browser profile for work that does not need your accounts.
 - Review which MCP tool calls your client approves automatically.
 
@@ -263,8 +289,9 @@ The debugging port gives every program on your machine full control of the brows
 
 - Chromium-based browsers only.
 - The Windows build has been cross-compiled from Linux but never run on Windows.
-- `dom`, `styles` and `screenshot` select elements with `querySelector` on the top-level document. They do not reach into iframes or shadow roots. Use `evaluate` for those.
-- There are no click, type or scroll tools. Use `evaluate` or the `cdp` tool with `Input.*` methods.
+- `dom`, `styles`, `screenshot` and the interaction tools select elements with `querySelector` on the top-level document. They do not reach into iframes or shadow roots. Use `evaluate`, or `click_at` with coordinates, for those.
+- `drag` uses mouse events. Chromium's native HTML5 drag and drop needs drag events that it does not send, so it will not trigger `draggable` elements that listen for `dragstart` and `drop`.
+- Interaction tools are addressed by CSS selector. There is no snapshot of numbered elements to pick from.
 - Only tabs are exposed. Extension pages and service workers are not.
 - Network capture covers requests made after attaching to a tab.
 
